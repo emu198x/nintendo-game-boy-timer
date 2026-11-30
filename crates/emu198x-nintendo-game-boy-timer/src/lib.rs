@@ -362,6 +362,27 @@ mod tests {
         assert_eq!(timer.tima, 1);
     }
 
+    #[test]
+    fn write_tac_with_no_falling_edge_leaves_tima_alone() {
+        let mut timer = Timer::new();
+        timer.tac = 0x01; // disabled, bit 3
+        run_t(&mut timer, 8); // bit 3 high, but the timer is off
+        timer.write_tac(0x05); // enabling raises the signal: no falling edge
+        assert_eq!(timer.tima, 0);
+    }
+
+    // -- Plain register writes -----------------------------------------
+
+    #[test]
+    fn tima_and_tma_writes_outside_a_reload_set_only_their_register() {
+        let mut timer = Timer::new();
+        timer.write_tima(0x42);
+        assert_eq!(timer.read_tima(), 0x42);
+        timer.write_tma(0x99);
+        assert_eq!(timer.read_tma(), 0x99);
+        assert_eq!(timer.read_tima(), 0x42, "TMA reaches TIMA only on a reload");
+    }
+
     // -- Overflow latching --------------------------------------------
 
     #[test]
