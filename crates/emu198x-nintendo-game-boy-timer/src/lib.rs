@@ -21,8 +21,6 @@
 //! the selected bit currently high triggers a TIMA increment) and the
 //! "TAC-write glitch" (a TAC change that flips the selected-bit state
 //! from 1 to 0 also triggers).
-//!
-//! Ported from `~/Projects/Emu198x-Zig/src/timer.zig`.
 
 #![cfg_attr(not(test), no_std)]
 
