@@ -35,6 +35,9 @@ pub const REG_TAC: u16 = 0xFF07;
 /// `IF` bit position the machine sets when a TIMA overflow latches.
 pub const IF_TIMER_BIT: u8 = 2;
 
+/// T-cycles from TIMA overflowing to its reload from TMA.
+const RELOAD_DELAY: u8 = 4;
+
 /// Timer block. Tick at the master clock rate (one call per T-cycle)
 /// or use [`Timer::tick_m`] for one call per CPU m-cycle.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,6 +110,54 @@ impl Timer {
         if old_bit && !new_bit {
             self.increment_tima();
         }
+    }
+
+    /// How many T-cycles can pass before one could latch an overflow, if
+    /// the registers are left alone. `u32::MAX` when TIMA is stopped.
+    #[must_use]
+    pub fn quiet_cycles(&self) -> u32 {
+        if self.overflow_latched {
+            return 0;
+        }
+        if self.reload_delay != 0 {
+            return u32::from(self.reload_delay) - 1;
+        }
+        // The overflow is latched as TIMA reloads, after the delay.
+        self.cycles_to_wrap()
+            .map_or(u32::MAX, |cycles| cycles + u32::from(RELOAD_DELAY) - 1)
+    }
+
+    /// Advance `cycles` T-cycles, exactly as that many calls to
+    /// [`Timer::tick_t`] would. The stretches in which TIMA only counts take
+    /// one step each.
+    pub fn run(&mut self, mut cycles: u32) {
+        while cycles != 0 {
+            let counting = match self.cycles_to_wrap() {
+                _ if self.reload_delay != 0 => 0,
+                Some(wrap) => cycles.min(wrap - 1),
+                None => cycles,
+            };
+            if counting == 0 {
+                self.tick_t();
+                cycles -= 1;
+                continue;
+            }
+            if let Some(bit) = self.selected_bit() {
+                let period = 2 << bit;
+                let phase = u32::from(self.counter) % period;
+                self.tima += ((phase + counting) / period) as u8;
+            }
+            self.counter = self.counter.wrapping_add(counting as u16);
+            self.reloaded_this_t_cycle = false;
+            cycles -= counting;
+        }
+    }
+
+    /// The T-cycle in which TIMA wraps to zero, counting the next as 1.
+    fn cycles_to_wrap(&self) -> Option<u32> {
+        let period = 2 << self.selected_bit()?;
+        let to_edge = period - u32::from(self.counter) % period;
+        Some(to_edge + u32::from(0xFF - self.tima) * period)
     }
 
     /// Convenience: advance one CPU m-cycle (4 T-cycles). Use this
@@ -197,22 +248,27 @@ impl Timer {
     /// selected_counter_bit)`. TIMA increments on the falling edge
     /// of this combined signal.
     fn timer_bit(&self) -> bool {
+        self.selected_bit()
+            .is_some_and(|bit| ((self.counter >> bit) & 1) != 0)
+    }
+
+    /// The counter bit TAC selects, or `None` while TIMA is stopped.
+    fn selected_bit(&self) -> Option<u32> {
         if (self.tac & 0x04) == 0 {
-            return false;
+            return None;
         }
-        let bit_pos = match self.tac & 0b11 {
+        Some(match self.tac & 0b11 {
             0 => 9, // every 1024 T-cycles
             1 => 3, // every 16 T-cycles
             2 => 5, // every 64 T-cycles
             _ => 7, // every 256 T-cycles
-        };
-        ((self.counter >> bit_pos) & 1) != 0
+        })
     }
 
     fn increment_tima(&mut self) {
         self.tima = self.tima.wrapping_add(1);
         if self.tima == 0 {
-            self.reload_delay = 4;
+            self.reload_delay = RELOAD_DELAY;
         }
     }
 
@@ -456,5 +512,69 @@ mod tests {
         timer.counter = 14;
         timer.tick_m();
         assert_eq!(timer.tima, 1);
+    }
+
+    fn random(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state >> 3
+    }
+
+    /// `run` against `tick_t`, with writes at random moments.
+    #[test]
+    fn running_a_stretch_matches_ticking_through_it() {
+        let mut state = 0x1234_5678;
+        for tac in 0..8 {
+            let mut run = Timer::new();
+            run.write_tac(tac);
+            let mut ticked = run;
+            let mut overflows = 0;
+            for _ in 0..4_000 {
+                let quiet = run.quiet_cycles();
+                let already = run.overflow_latched;
+                assert!(!already || quiet == 0);
+                let most = if random(&mut state) % 4 == 0 {
+                    3_000
+                } else {
+                    40
+                };
+                let mut cycles = random(&mut state) % most;
+                if random(&mut state) % 3 == 0 {
+                    cycles = quiet.min(20_000); // Right up to the edge.
+                }
+                run.run(cycles);
+                for cycle in 0..cycles {
+                    ticked.tick_t();
+                    assert!(
+                        already || !ticked.overflow_latched || cycle >= quiet,
+                        "TAC {tac}: latched after {cycle}, not {quiet}"
+                    );
+                }
+                assert_eq!(run, ticked, "TAC {tac}");
+                if cycles == quiet && quiet != 0 {
+                    let mut next = run;
+                    next.tick_t();
+                    assert!(next.overflow_latched, "TAC {tac}: {quiet} is too few");
+                }
+                let value = random(&mut state) as u8;
+                let what = random(&mut state) % 12;
+                for timer in [&mut run, &mut ticked] {
+                    match what {
+                        0 => timer.write_div(),
+                        1 => timer.write_tima(value | 0xF0),
+                        2 => timer.write_tma(value),
+                        3 => timer.write_tac(tac),
+                        4 => timer.write_tac(value),
+                        _ => {}
+                    }
+                }
+                if what != 5 {
+                    overflows += u32::from(run.consume_overflow());
+                    ticked.consume_overflow();
+                }
+            }
+            assert!(overflows > 100, "TAC {tac}: {overflows} overflows");
+        }
     }
 }
